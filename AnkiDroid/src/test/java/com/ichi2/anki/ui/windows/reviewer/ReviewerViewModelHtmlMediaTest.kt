@@ -9,6 +9,7 @@ import com.ichi2.anki.RobolectricTest
 import com.ichi2.anki.pages.PostRequestUri
 import com.ichi2.anki.preferences.reviewer.ViewerAction
 import com.ichi2.anki.reviewer.CardSide
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -257,14 +258,18 @@ class ReviewerViewModelHtmlMediaTest : RobolectricTest() {
      * Plays the `[sound:]` tags of [side]: there are none, so they complete at once,
      * which starts the countdown if 'Wait for audio' is enabled.
      */
-    private suspend fun completeSoundTags(
+    private fun completeSoundTags(
         viewModel: ReviewerViewModel,
         side: CardSide,
     ) {
         val player = viewModel.cardMediaPlayer
-        player.playAllForSide(side)
-        // the listener is called in the job, from another thread
-        player.playAvTagsJob?.join()
+        // The listener is called in the job, from another thread, and starts the countdown.
+        // Block instead of suspending: while a test is suspended, runTest runs the delayed tasks,
+        // so the countdown could end before the test continues.
+        runBlocking {
+            player.playAllForSide(side)
+            player.playAvTagsJob?.join()
+        }
         player.playAvTagsJob = null
     }
 
