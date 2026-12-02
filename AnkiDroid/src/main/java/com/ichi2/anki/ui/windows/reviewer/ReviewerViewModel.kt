@@ -16,6 +16,7 @@ import com.ichi2.anki.Flag
 import com.ichi2.anki.R
 import com.ichi2.anki.Reviewer
 import com.ichi2.anki.asyncIO
+import com.ichi2.anki.backend.stripHTML
 import com.ichi2.anki.cardviewer.SingleCardSide
 import com.ichi2.anki.cardviewer.appendNoSuggestAttributes
 import com.ichi2.anki.common.android.appContext
@@ -63,6 +64,7 @@ import com.ichi2.anki.utils.ext.cardStatsNoCardClean
 import com.ichi2.anki.utils.ext.flag
 import com.ichi2.anki.utils.ext.getLongOrNull
 import com.ichi2.anki.utils.ext.setUserFlagForCards
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -214,7 +216,11 @@ class ReviewerViewModel(
             startAutoAdvanceCountdown()
         }
         viewModelScope.launch {
-            BackgroundListening.stopRequests.collect { onBackgroundListeningStopRequested() }
+            BackgroundListening.commands.collect { onBackgroundListeningCommand(it) }
+        }
+        viewModelScope.launch {
+            // the card may have been shown before background listening was enabled
+            isBackgroundListeningActiveFlow.collect { updateNowPlaying() }
         }
     }
 
@@ -251,6 +257,8 @@ class ReviewerViewModel(
      * @see emptyPreviewDeck
      */
     override fun onCleared() {
+        BackgroundListening.isPaused.value = false
+        BackgroundListening.nowPlaying.value = null
         BackgroundListening.stop(appContext)
         val deckId = studiedDeckId ?: return
         if (!repository.shouldEmptyPreviewDecksOnExit) return
@@ -582,27 +590,154 @@ class ReviewerViewModel(
         actionFeedbackFlow.emit(appContext.getString(message))
     }
 
+    /** Number of different cards shown since the screen was opened */
+    private var shownCardCount = 0
+    private var lastShownCardId: CardId? = null
+
     /**
-     * The 'Stop' action of the notification of [BackgroundListeningService]:
-     * turns off auto advance and silences the card.
+     * Updates the card shown by the notification of [BackgroundListeningService],
+     * and by the devices that display what is playing.
      */
-    private fun onBackgroundListeningStopRequested() {
-        Timber.i("ReviewerViewModel::onBackgroundListeningStopRequested")
+    private suspend fun updateNowPlaying() {
+        try {
+            val state = queueState.await()
+            val card = state?.topCard
+            if (card != null && card.id != lastShownCardId) {
+                lastShownCardId = card.id
+                shownCardCount++
+            }
+            if (card == null || !isBackgroundListeningActive) {
+                BackgroundListening.nowPlaying.value = null
+                return
+            }
+            val (sortField, deckName) =
+                withCol {
+                    val note = card.note(this)
+                    val sortField = note.fields.getOrNull(note.notetype.sortf).orEmpty()
+                    sortField to decks.name(studiedDeckId ?: card.did)
+                }
+            BackgroundListening.nowPlaying.value =
+                BackgroundListening.NowPlaying(
+                    title = fieldAsPlainText(sortField).ifEmpty { deckName },
+                    deckName = deckName,
+                    trackNumber = shownCardCount,
+                    trackCount = state.counts.run { new + lrn + rev },
+                )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "failed to update the card shown by background listening")
+        }
+    }
+
+    /**
+     * Whether auto advance is paused by a [BackgroundListening.Command]. Unlike turning it off,
+     * [isAutoAdvanceEnabledFlow] is still true, and [BackgroundListeningService] keeps running.
+     */
+    private val isListeningPaused get() = BackgroundListening.isPaused.value
+
+    /** Whether the pause was caused by [BackgroundListening.Command.INTERRUPTION_BEGAN], so it ends with the interruption */
+    @Volatile
+    private var isPausedByInterruption = false
+
+    /**
+     * Handles the media buttons, the actions of the notification and the calls
+     * reported by [BackgroundListeningService], which runs while auto advance is on.
+     */
+    private fun onBackgroundListeningCommand(command: BackgroundListening.Command) {
+        Timber.i("ReviewerViewModel::onBackgroundListeningCommand %s", command)
         launchCatchingIO {
             actionsMutex.withLock {
-                autoAdvance.isEnabled = false
-                isAutoAdvanceEnabledFlow.value = false
-                stopAutoAdvance()
-                cardMediaPlayer.stop()
-                eval.emit(PAUSE_HTML_MEDIA_JS)
+                if (!isAutoAdvanceEnabledFlow.value) return@withLock
+                when (command) {
+                    BackgroundListening.Command.PAUSE -> pauseListening(isInterruption = false)
+                    BackgroundListening.Command.INTERRUPTION_BEGAN -> pauseListening(isInterruption = true)
+                    BackgroundListening.Command.RESUME -> resumeListening()
+                    BackgroundListening.Command.INTERRUPTION_ENDED -> if (isPausedByInterruption) resumeListening()
+                    BackgroundListening.Command.NEXT -> stepForward()
+                    BackgroundListening.Command.PREVIOUS -> replayCard()
+                    BackgroundListening.Command.STOP -> {
+                        endListeningPause()
+                        autoAdvance.isEnabled = false
+                        isAutoAdvanceEnabledFlow.value = false
+                        silenceCard()
+                    }
+                }
             }
         }
     }
 
+    /** Stops the countdown and the media of the card */
+    private suspend fun silenceCard() {
+        stopAutoAdvance()
+        cardMediaPlayer.stop()
+        eval.emit(PAUSE_HTML_MEDIA_JS)
+    }
+
+    private suspend fun pauseListening(isInterruption: Boolean) {
+        if (isListeningPaused) {
+            // a pause requested by the user doesn't end with the interruption
+            if (!isInterruption) isPausedByInterruption = false
+            return
+        }
+        isPausedByInterruption = isInterruption
+        BackgroundListening.isPaused.value = true
+        // nothing starts the countdown while paused
+        autoAdvance.isEnabled = false
+        silenceCard()
+        actionFeedbackFlow.emit(appContext.getString(R.string.background_listening_paused))
+    }
+
+    /** @return whether it was paused */
+    private fun endListeningPause(): Boolean {
+        val wasPaused = isListeningPaused
+        isPausedByInterruption = false
+        BackgroundListening.isPaused.value = false
+        autoAdvance.isEnabled = isAutoAdvanceEnabledFlow.value
+        return wasPaused
+    }
+
+    /** Plays the current card side again, as its media was stopped, which also starts its countdown */
+    private suspend fun resumeListening() {
+        if (!endListeningPause()) return
+        actionFeedbackFlow.emit(appContext.getString(R.string.background_listening_resumed))
+        if (showingAnswer.value) {
+            onCardSideChangeForAutoAdvance()
+            showAnswer()
+            loadAndPlayMedia(CardSide.ANSWER)
+            if (!autoAdvance.shouldWaitForAudio()) {
+                autoAdvance.onShowAnswer()
+            } // else wait for onMediaGroupCompleted
+        } else {
+            showQuestion()
+            loadAndPlayMedia(CardSide.QUESTION)
+        }
+    }
+
+    /** Runs the auto advance action of the current card side now, instead of when its countdown ends */
+    private suspend fun stepForward() {
+        endListeningPause()
+        // the action isn't run again by the countdown
+        stopAutoAdvance()
+        // media played by the HTML of the card keeps playing after the side changes
+        eval.emit(PAUSE_HTML_MEDIA_JS)
+        val action = if (showingAnswer.value) autoAdvance.answerAction() else autoAdvance.questionAction()
+        onAutoAdvanceAction(action)
+    }
+
+    /** Plays the current card again, from its question */
+    private suspend fun replayCard() {
+        endListeningPause()
+        stopAutoAdvance()
+        eval.emit(PAUSE_HTML_MEDIA_JS)
+        showQuestion()
+        loadAndPlayMedia(CardSide.QUESTION)
+    }
+
     private suspend fun toggleAutoAdvance() {
         Timber.v("ReviewerViewModel::toggleAutoAdvance")
-        autoAdvance.isEnabled = !autoAdvance.isEnabled
-        isAutoAdvanceEnabledFlow.value = autoAdvance.isEnabled
+        isAutoAdvanceEnabledFlow.value = !isAutoAdvanceEnabledFlow.value
+        endListeningPause()
         val message =
             if (autoAdvance.isEnabled) {
                 TR.actionsAutoAdvanceActivated()
@@ -788,6 +923,7 @@ class ReviewerViewModel(
         onCardUpdatedFlow.emit(Unit) // must be before showQuestion()
         // must be before showQuestion(), so the counts can be used by the API
         countsFlow.emit(StudyCounts(state))
+        updateNowPlaying()
         showQuestion()
         loadAndPlayMedia(CardSide.QUESTION)
         canBuryNoteFlow.emit(isBuryNoteAvailable(card))
@@ -1037,5 +1173,20 @@ class ReviewerViewModel(
         /** Pauses the `<audio>` and `<video>` elements of the card, e.g. ones played by its template */
         @VisibleForTesting
         const val PAUSE_HTML_MEDIA_JS = "document.querySelectorAll('audio, video').forEach(media => media.pause());"
+
+        private val SOUND_TAG_REGEX = Regex("""\[sound:[^\]]*\]""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        /** HTML tags that start a new line, so the text around them is not a single word */
+        private val LINE_BREAK_TAG_REGEX = Regex("""</?(br|div|p|li|tr|td|h[1-6])\b[^>]*>""", RegexOption.IGNORE_CASE)
+
+        /** @return the text of a note field, without HTML, sound tags and line breaks */
+        @VisibleForTesting
+        fun fieldAsPlainText(field: String): String =
+            stripHTML(field.replace(SOUND_TAG_REGEX, " ").replace(LINE_BREAK_TAG_REGEX, " "))
+                // a non-breaking space isn't matched by \s
+                .replace('\u00A0', ' ')
+                .replace(WHITESPACE_REGEX, " ")
+                .trim()
     }
 }

@@ -2,19 +2,27 @@
 
 package com.ichi2.anki.ui.windows.reviewer
 
+import android.app.Notification
 import android.content.ComponentName
 import android.content.Intent
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ichi2.anki.RobolectricTest
 import com.ichi2.anki.preferences.reviewer.ViewerAction
 import com.ichi2.anki.previewer.CardViewerActivity
 import com.ichi2.anki.settings.Prefs
+import com.ichi2.anki.ui.windows.reviewer.BackgroundListening.Command
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -27,6 +35,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /** 'Continue auto advance in the background' */
@@ -118,7 +127,7 @@ class BackgroundListeningTest : RobolectricTest() {
                 val evals = async { viewModel.eval.first { it == ReviewerViewModel.PAUSE_HTML_MEDIA_JS } }
                 runCurrent()
 
-                BackgroundListening.requestStop()
+                BackgroundListening.send(Command.STOP)
                 runCurrent()
 
                 assertFalse(viewModel.isAutoAdvanceEnabledFlow.value)
@@ -150,7 +159,7 @@ class BackgroundListeningTest : RobolectricTest() {
     @Test
     fun `stop action of the service requests a stop and stops the service`() =
         runTest {
-            val stopRequest = async { BackgroundListening.stopRequests.first() }
+            val stopRequest = async { BackgroundListening.commands.first() }
             runCurrent()
 
             val intent = Intent(targetContext, BackgroundListeningService::class.java).setAction(BackgroundListeningService.ACTION_STOP)
@@ -162,9 +171,193 @@ class BackgroundListeningTest : RobolectricTest() {
                     .get()
             runCurrent()
 
-            assertTrue(stopRequest.isCompleted)
+            assertEquals(Command.STOP, stopRequest.await())
             assertTrue(shadowOf(service).isStoppedBySelf)
         }
+
+    @Test
+    fun `media buttons send commands`() =
+        runTest {
+            val commands = collectCommands(count = 5)
+            withService { service ->
+                with(service.sessionCallback) {
+                    onPause()
+                    onPlay()
+                    onSkipToNext()
+                    onSkipToPrevious()
+                    onStop()
+                }
+                runCurrent()
+            }
+            assertEquals(
+                listOf(Command.PAUSE, Command.RESUME, Command.NEXT, Command.PREVIOUS, Command.STOP),
+                commands.await(),
+            )
+        }
+
+    @Test
+    fun `a call interrupts until shortly after it ends`() =
+        runTest {
+            val commands = collectCommands(count = 2)
+            withService { service ->
+                service.onAudioModeChanged(AudioManager.MODE_RINGTONE)
+                // answering the call isn't another interruption
+                service.onAudioModeChanged(AudioManager.MODE_IN_CALL)
+                runCurrent()
+                assertFalse(commands.isCompleted, "only the start of the interruption was sent")
+
+                service.onAudioModeChanged(AudioManager.MODE_NORMAL)
+                advanceTimeBy(BackgroundListeningService.INTERRUPTION_END_DELAY - 100.milliseconds)
+                runCurrent()
+                assertFalse(commands.isCompleted, "the end is delayed")
+                advanceTimeBy(200.milliseconds)
+                runCurrent()
+            }
+            assertEquals(listOf(Command.INTERRUPTION_BEGAN, Command.INTERRUPTION_ENDED), commands.await())
+        }
+
+    @Test
+    fun `a call that starts again before the delay ends is the same interruption`() =
+        runTest {
+            val commands = collectCommands(count = 2)
+            withService { service ->
+                service.onAudioModeChanged(AudioManager.MODE_IN_CALL)
+                service.onAudioModeChanged(AudioManager.MODE_NORMAL)
+                advanceTimeBy(500.milliseconds)
+                service.onAudioModeChanged(AudioManager.MODE_IN_COMMUNICATION)
+                advanceTimeBy(60.seconds)
+                runCurrent()
+                assertFalse(commands.isCompleted)
+
+                service.onAudioModeChanged(AudioManager.MODE_NORMAL)
+                advanceTimeBy(2.seconds)
+                runCurrent()
+            }
+            assertEquals(listOf(Command.INTERRUPTION_BEGAN, Command.INTERRUPTION_ENDED), commands.await())
+        }
+
+    @Test
+    fun `the normal audio mode is not an interruption`() =
+        runTest {
+            val command = async { BackgroundListening.commands.first() }
+            runCurrent()
+            withService { service ->
+                service.onAudioModeChanged(AudioManager.MODE_NORMAL)
+                advanceTimeBy(60.seconds)
+                runCurrent()
+            }
+            assertFalse(command.isCompleted)
+            command.cancel()
+        }
+
+    @Test
+    fun `unplugging the headphones pauses`() =
+        runTest {
+            val command = async { BackgroundListening.commands.first() }
+            runCurrent()
+            withService {
+                targetContext.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                shadowOf(Looper.getMainLooper()).idle()
+                runCurrent()
+            }
+            assertEquals(Command.PAUSE, command.await())
+        }
+
+    @Test
+    fun `notification offers to pause or to resume`() =
+        runTest {
+            withService { service ->
+                fun actionTitles() = shadowOf(service).lastForegroundNotification.actions.map { it.title.toString() }
+                assertEquals(listOf("Previous", "Pause", "Next", "Stop"), actionTitles())
+
+                BackgroundListening.isPaused.value = true
+                runCurrent()
+                assertEquals(listOf("Previous", "Resume", "Next", "Stop"), actionTitles())
+
+                BackgroundListening.isPaused.value = false
+                runCurrent()
+                assertEquals(listOf("Previous", "Pause", "Next", "Stop"), actionTitles())
+            }
+        }
+
+    @Test
+    fun `notification shows the card that is studied`() =
+        runTest {
+            withService { service ->
+                fun notification() = shadowOf(service).lastForegroundNotification
+                assertEquals("Auto advance is running", notification().extras.getString(Notification.EXTRA_TITLE))
+
+                BackgroundListening.nowPlaying.value =
+                    BackgroundListening.NowPlaying(title = "слово", deckName = "Exercise::Russian", trackNumber = 2, trackCount = 150)
+                runCurrent()
+
+                assertEquals("слово", notification().extras.getString(Notification.EXTRA_TITLE))
+                assertEquals("Exercise::Russian", notification().extras.getString(Notification.EXTRA_TEXT))
+                assertTrue(notification().extras.containsKey(Notification.EXTRA_MEDIA_SESSION), "shown as media controls")
+            }
+        }
+
+    @Test
+    fun `card is sent as the title, album and track of what is playing`() {
+        val metadata =
+            BackgroundListening
+                .NowPlaying(title = "слово", deckName = "Exercise::Russian", trackNumber = 2, trackCount = 150)
+                .toMediaMetadata(artist = "AnkiDroid")
+
+        assertEquals("слово", metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
+        assertEquals("Exercise::Russian", metadata.getString(MediaMetadata.METADATA_KEY_ALBUM))
+        assertEquals("AnkiDroid", metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))
+        assertEquals(2, metadata.getLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER))
+        assertEquals(150, metadata.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS))
+    }
+
+    @Test
+    fun `stop of the media controls sends a command`() =
+        runTest {
+            val command = async { BackgroundListening.commands.first() }
+            runCurrent()
+            withService { service ->
+                service.sessionCallback.onCustomAction(BackgroundListeningService.ACTION_STOP, null)
+                runCurrent()
+            }
+            assertEquals(Command.STOP, command.await())
+        }
+
+    @Test
+    fun `pause and resume actions of the notification send commands and keep the service running`() =
+        runTest {
+            val commands = collectCommands(count = 2)
+            val intent = Intent(targetContext, BackgroundListeningService::class.java)
+            val controller = Robolectric.buildService(BackgroundListeningService::class.java, intent).create().startCommand(0, 1)
+            try {
+                val service = controller.get()
+                service.onStartCommand(Intent(intent).setAction(BackgroundListeningService.ACTION_PAUSE), 0, 2)
+                service.onStartCommand(Intent(intent).setAction(BackgroundListeningService.ACTION_RESUME), 0, 3)
+                runCurrent()
+                assertFalse(shadowOf(service).isStoppedBySelf)
+            } finally {
+                controller.destroy()
+            }
+            assertEquals(listOf(Command.PAUSE, Command.RESUME), commands.await())
+        }
+
+    private fun TestScope.collectCommands(count: Int) = async { BackgroundListening.commands.take(count).toList() }.also { runCurrent() }
+
+    private suspend fun withService(block: suspend (BackgroundListeningService) -> Unit) {
+        val intent = Intent(targetContext, BackgroundListeningService::class.java)
+        val controller = Robolectric.buildService(BackgroundListeningService::class.java, intent).create().startCommand(0, 1)
+        try {
+            block(controller.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @After
+    fun resetState() {
+        BackgroundListening.isPaused.value = false
+        BackgroundListening.nowPlaying.value = null
+    }
 
     private fun TestScope.advance(duration: Duration) {
         advanceTimeBy(duration)
