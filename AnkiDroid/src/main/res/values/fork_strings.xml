@@ -15,4 +15,11 @@
     <string name="background_listening_notification_title" translatable="false">Auto advance is running</string>
     <string name="background_listening_notification_text" translatable="false">Studying continues while the screen is off</string>
     <string name="background_listening_stop" translatable="false">Stop</string>
+    <string name="background_listening_pause" translatable="false">Pause</string>
+    <string name="background_listening_resume" translatable="false">Resume</string>
+    <string name="background_listening_next" translatable="false">Next</string>
+    <string name="background_listening_previous" translatable="false">Previous</string>
+    <string name="background_listening_notification_title_paused" translatable="false">Auto advance is paused</string>
+    <string name="background_listening_paused" translatable="false">Auto advance paused</string>
+    <string name="background_listening_resumed" translatable="false">Auto advance resumed</string>
 </resources>

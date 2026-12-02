@@ -52,9 +52,9 @@ class AutoAdvance(
 
     private suspend fun durationToShowAnswerFor() = settings.await().durationToShowAnswerFor
 
-    private suspend fun questionAction() = settings.await().questionAction
+    suspend fun questionAction() = settings.await().questionAction
 
-    private suspend fun answerAction() = settings.await().answerAction
+    suspend fun answerAction() = settings.await().answerAction
 
     suspend fun shouldWaitForAudio() = settings.await().waitForAudio
 
